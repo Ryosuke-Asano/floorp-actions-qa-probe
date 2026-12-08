@@ -125,19 +125,23 @@ async def initialize_process(command, environment, cwd, timeout):
         finally:
             # A child can otherwise fill its stdout pipe while the parent waits for it to exit.
             process.stdin.close()
+            returncode = process.returncode
             if process.returncode is None:
                 try:
                     process.kill()
                 except ProcessLookupError:
                     pass
             await asyncio.wait_for(process.communicate(), timeout=5)
+            if returncode is None and response is None:
+                returncode = process.returncode
         stderr.seek(0)
         diagnostic = stderr.read(8192).decode("utf-8", errors="replace")
 
     if response is None:
         if AUTH_REQUIRED.search(diagnostic):
             return {"status": "unavailable", "reason": "Devin CLI requires authentication to initialize ACP"}
-        return {"status": "failed", "reason": failure}
+        return {"status": "failed", "reason": failure, "process_exit_code": returncode,
+                "stderr": diagnostic[-1000:].strip()}
     if response.get("jsonrpc") != "2.0":
         return {"status": "failed", "reason": "ACP initialize reply did not use JSON-RPC 2.0"}
     error = response.get("error")
