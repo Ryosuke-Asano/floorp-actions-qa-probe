@@ -85,10 +85,14 @@ def install_bundle(root, target, evidence):
 def clean_environment(root):
     system_paths = {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
     child = {key: value for key, value in os.environ.items() if key.upper() in system_paths}
-    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TEMP", "TMP", "TMPDIR"):
-        directory = root / key.lower()
-        directory.mkdir(mode=0o700)
+    paths = {key: root / key.lower() for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                                "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TEMP", "TMP", "TMPDIR")}
+    # Windows resolves Known Folders below USERPROFILE even when APPDATA is set.
+    windows_data = paths["USERPROFILE"] / "AppData"
+    paths["APPDATA"] = windows_data / "Roaming"
+    paths["LOCALAPPDATA"] = windows_data / "Local"
+    for key, directory in paths.items():
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         child[key] = str(directory)
     return child
 
