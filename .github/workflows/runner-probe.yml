@@ -2,13 +2,21 @@ name: Floorp runner probe
 
 on:
   workflow_dispatch:
+    inputs:
+      probe:
+        description: Probe to run
+        type: choice
+        default: desktop
+        options:
+          - desktop
+          - acp
 
 permissions:
   contents: read
 
 jobs:
-  desktop:
-    name: Desktop / ${{ matrix.target }}
+  probe:
+    name: ${{ inputs.probe }} / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
@@ -30,21 +38,37 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Linux desktop test tools
-        if: runner.os == 'Linux'
+        if: inputs.probe == 'desktop' && runner.os == 'Linux'
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox scrot
       - name: Exercise Floorp on the runner desktop
+        if: inputs.probe == 'desktop'
         env:
           QA_TARGET: ${{ matrix.target }}
           QA_RUNNER: ${{ matrix.runner }}
         run: python scripts/probe.py
       - name: Upload probe evidence
-        if: always()
+        if: always() && inputs.probe == 'desktop'
         uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.target }}
           path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/setup-python@v6
+        if: inputs.probe == 'acp'
+        with:
+          python-version: '3.12'
+      - name: Initialize the native Devin ACP process
+        if: inputs.probe == 'acp'
+        run: python scripts/probe_acp.py
+      - name: Upload ACP probe evidence
+        if: always() && inputs.probe == 'acp'
+        uses: actions/upload-artifact@v4
+        with:
+          name: acp-${{ matrix.target }}
+          path: evidence-acp/
           if-no-files-found: warn
           retention-days: 7

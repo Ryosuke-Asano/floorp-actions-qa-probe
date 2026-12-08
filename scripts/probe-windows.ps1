@@ -151,6 +151,9 @@ try {
     if ([FloorpQaDesktop]::GetForegroundWindow() -ne $window) {
         throw "The fixture loaded, but Windows could not foreground Floorp window $window in session $session."
     }
+    if (Test-Path -LiteralPath $click) {
+        throw 'A click.json receipt appeared before Windows keyboard input.'
+    }
 
     $enter = 0x0D
     $tab = 0x09
@@ -194,12 +197,20 @@ try {
     Write-Host "Trusted fixture activation recorded. Captured $($bounds.Width)x$($bounds.Height) desktop.png."
 } finally {
     if ($launcher) {
-        Get-ProbeBrowserProcess | Stop-Process -Force -ErrorAction SilentlyContinue
+        $ownedBrowsers = @(Get-ProbeBrowserProcess)
+        $ownedBrowsers | Stop-Process -Force -ErrorAction SilentlyContinue
+        foreach ($ownedBrowser in $ownedBrowsers) {
+            if (!$ownedBrowser.WaitForExit(5000)) {
+                Write-Warning "Floorp process $($ownedBrowser.Id) still has not exited."
+            }
+            $ownedBrowser.Dispose()
+        }
         $launcher.Dispose()
     }
     if ($installer) {
         if (!$installer.HasExited) {
             & "$env:SystemRoot\System32\taskkill.exe" /PID $installer.Id /T /F | Out-Null
+            [void]$installer.WaitForExit(5000)
         }
         $installer.Dispose()
     }
