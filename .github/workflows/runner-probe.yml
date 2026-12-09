@@ -12,6 +12,15 @@ on:
           - acp
           - agent
           - relay
+      relay_target:
+        description: Desktop for the live relay probe
+        type: choice
+        default: linux-x64
+        options:
+          - linux-x64
+          - windows-x64
+          - macos-intel
+          - macos-arm64
 
 permissions:
   contents: read
@@ -109,9 +118,13 @@ jobs:
           retention-days: 7
 
   relay:
-    name: Local Devin relay / Linux x64
+    name: Local Devin relay / ${{ inputs.relay_target }}
     if: inputs.probe == 'relay' && github.ref == 'refs/heads/main' && github.repository == 'Ryosuke-Asano/floorp-actions-qa-probe'
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        runner:
+          - ${{ fromJSON('{"linux-x64":"ubuntu-24.04","windows-x64":"windows-2025","macos-intel":"macos-15-intel","macos-arm64":"macos-15"}')[inputs.relay_target] }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 14
     permissions:
       contents: read
@@ -121,24 +134,19 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Linux desktop test tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox scrot
       - name: Start the disposable Floorp desktop
         env:
           QA_AGENT: relay
-          QA_TARGET: linux-x64
-          QA_RUNNER: ubuntu-24.04
+          QA_TARGET: ${{ inputs.relay_target }}
+          QA_RUNNER: ${{ matrix.runner }}
           QA_STATUS_TOKEN: ${{ github.token }}
-        run: |
-          (
-            set +e
-            python scripts/probe.py
-            echo "$?" > "$RUNNER_TEMP/floorp-relay-exit.tmp"
-            mv "$RUNNER_TEMP/floorp-relay-exit.tmp" "$RUNNER_TEMP/floorp-relay-exit"
-          ) </dev/null >"$RUNNER_TEMP/floorp-relay.log" 2>&1 &
+        run: python scripts/probe_relay_job.py start
       - name: Wait for the initial Floorp observation
-        run: bash scripts/wait-relay.sh evidence/relay-stage-1/observation.json
+        run: python scripts/probe_relay_job.py wait 1
       - name: Publish the initial observation
         uses: actions/upload-artifact@v4
         with:
@@ -148,7 +156,7 @@ jobs:
           retention-days: 7
           overwrite: true
       - name: Wait for the first model-directed action
-        run: bash scripts/wait-relay.sh evidence/relay-stage-2/observation.json
+        run: python scripts/probe_relay_job.py wait 2
       - name: Publish the second observation
         uses: actions/upload-artifact@v4
         with:
@@ -158,7 +166,7 @@ jobs:
           retention-days: 7
           overwrite: true
       - name: Wait for the second model-directed action
-        run: bash scripts/wait-relay.sh evidence/relay-stage-3/observation.json
+        run: python scripts/probe_relay_job.py wait 3
       - name: Publish the completed observation
         uses: actions/upload-artifact@v4
         with:
@@ -169,13 +177,4 @@ jobs:
           overwrite: true
       - name: Check the relay process result
         if: always()
-        run: |
-          if [[ ! -e "$RUNNER_TEMP/floorp-relay.log" ]]; then
-            exit 0
-          fi
-          if ! bash scripts/wait-relay.sh "$RUNNER_TEMP/floorp-relay-exit"; then
-            cat "$RUNNER_TEMP/floorp-relay.log"
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/floorp-relay.log"
-          test "$(cat "$RUNNER_TEMP/floorp-relay-exit")" = 0
+        run: python scripts/probe_relay_job.py finish

@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -144,20 +145,34 @@ def wait_for_status(identity, stage, token):
 def run_desktop(command, stage):
     env = os.environ.copy()
     env.pop("QA_STATUS_TOKEN", None)
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     try:
-        subprocess.run(command, check=True, timeout=10, env=env)
+        subprocess.run(command, check=True, timeout=15, env=env, **options)
     except (OSError, subprocess.SubprocessError):
         raise RelayError(f"{command[0]} failed during stage {stage}") from None
 
 
-def publish_observation(evidence, identity, fixture):
+def desktop_command(system, operation, window, value):
+    if system == "Windows":
+        return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                "scripts/probe-windows.ps1", "-Operation", operation, "-WindowHandle", window, "-Value", str(value)]
+    if system == "Darwin":
+        return ["bash", "scripts/probe-macos.sh", f"--relay-{operation.lower()}", window, str(value)]
+    if system == "Linux":
+        if operation == "Capture":
+            return ["scrot", str(value)]
+        return ["xdotool", "windowactivate", "--sync", window, "key", "--clearmodifiers", value]
+    raise RelayError("Unsupported desktop system")
+
+
+def publish_observation(evidence, identity, fixture, window):
     stage = fixture["stage"]
     folder = evidence / f"relay-stage-{stage}"
     screenshot = folder / "desktop.png"
     try:
         folder.mkdir()
         time.sleep(0.25)  # Allow X11 to paint the stage after the browser reports it.
-        run_desktop(["scrot", str(screenshot)], stage)
+        run_desktop(desktop_command(identity["system"], "Capture", window, screenshot), stage)
         if screenshot.stat().st_size == 0:
             raise RelayError(f"Empty screenshot for stage {stage}")
         report = {
@@ -188,17 +203,19 @@ def main():
             "run_id": required_env("GITHUB_RUN_ID", r"[1-9][0-9]*"),
             "attempt": required_env("GITHUB_RUN_ATTEMPT", r"[1-9][0-9]*"),
             "sha": required_env("GITHUB_SHA", r"[a-f0-9]{40}"),
+            "target": required_env("QA_TARGET", r"linux-x64|windows-x64|macos-intel|macos-arm64"),
+            "system": platform.system(),
+            "architecture": platform.machine(),
         }
         token = os.environ.get("QA_STATUS_TOKEN")
         session = previous_key = None
         for stage in (1, 2, 3):
             fixture = wait_for_fixture(evidence, stage, session, previous_key)
-            publish_observation(evidence, identity, fixture)
+            publish_observation(evidence, identity, fixture, window)
             session = fixture["session"]
             if stage < 3:
                 previous_key = wait_for_status(identity, stage, token)
-                # With focus set, xdotool uses XTEST to send real display input.
-                run_desktop(["xdotool", "windowactivate", "--sync", window, "key", "--clearmodifiers", previous_key], stage)
+                run_desktop(desktop_command(identity["system"], "Key", window, previous_key), stage)
     except RelayError as error:
         print(f"Relay worker failed: {error}", file=sys.stderr)
         return 1

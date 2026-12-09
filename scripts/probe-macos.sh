@@ -1,6 +1,65 @@
 #!/bin/bash
 set -euo pipefail
 
+status_token=${QA_STATUS_TOKEN:-}
+export -n status_token
+unset QA_STATUS_TOKEN
+
+fail() {
+  printf 'macOS probe failed: %s\n' "$1" >&2
+  exit 1
+}
+
+capture_desktop() {
+  /usr/sbin/screencapture -m -x -t png "$1" && [[ -s "$1" ]]
+}
+
+focus_window() {
+  /usr/bin/osascript - "$@" <<'APPLESCRIPT'
+on run argv
+  set browserPID to (item 1 of argv) as integer
+  with timeout of 5 seconds
+    tell application "System Events"
+      set browserProcess to first application process whose unix id is browserPID
+      set frontmost of browserProcess to true
+      repeat 20 times
+        if frontmost of browserProcess then exit repeat
+        delay 0.1
+      end repeat
+      if not (frontmost of browserProcess) then error "Floorp could not become the frontmost application"
+      if (count of windows of browserProcess) is 0 then error "No visible Floorp window was available"
+
+      if (count of argv) is greater than 1 then
+        repeat with keyArgument in (items 2 thru -1 of argv)
+          set scanCode to keyArgument as integer
+          key code scanCode
+          delay 0.2
+        end repeat
+      end if
+    end tell
+  end timeout
+end run
+APPLESCRIPT
+}
+
+case "${1:-}" in
+  --relay-key|--relay-capture)
+    [[ $# -eq 3 && $2 =~ ^[1-9][0-9]*$ ]] || fail "$1 requires a positive decimal PID and one argument."
+    if [[ $1 == --relay-key ]]; then
+      case "$3" in
+        Left) focus_window "$2" 123 ;;
+        Right) focus_window "$2" 124 ;;
+        *) fail '--relay-key requires Left or Right.' ;;
+      esac
+    else
+      [[ $3 == /*.[pP][nN][gG] ]] || fail '--relay-capture requires an absolute PNG path.'
+      focus_window "$2"
+      capture_desktop "$3"
+    fi
+    exit 0
+    ;;
+esac
+
 : "${QA_INSTALLER:?Missing Floorp DMG path}"
 : "${QA_URL:?Missing local fixture URL}"
 : "${QA_EVIDENCE:?Missing evidence directory}"
@@ -12,15 +71,6 @@ mount_point="$work/dmg"
 app="$work/Floorp.app"
 mounted=0
 browser_pid=
-
-fail() {
-  printf 'macOS probe failed: %s\n' "$1" >&2
-  exit 1
-}
-
-capture_desktop() {
-  /usr/sbin/screencapture -m -x -t png "$1" && [[ -s "$1" ]]
-}
 
 cleanup() {
   local status=$?
@@ -65,32 +115,6 @@ wait_for_receipt() {
   [[ -s "$1" ]]
 }
 
-send_keys() {
-  /usr/bin/osascript - "$browser_pid" "$@" <<'APPLESCRIPT'
-on run argv
-  set browserPID to (item 1 of argv) as integer
-  with timeout of 5 seconds
-    tell application "System Events"
-      set browserProcess to first application process whose unix id is browserPID
-      set frontmost of browserProcess to true
-      repeat 20 times
-        if frontmost of browserProcess then exit repeat
-        delay 0.1
-      end repeat
-      if not (frontmost of browserProcess) then error "Floorp could not become the frontmost application"
-      if (count of windows of browserProcess) is 0 then error "No visible Floorp window was available"
-
-      repeat with keyArgument in (items 2 thru -1 of argv)
-        set scanCode to keyArgument as integer
-        key code scanCode
-        delay 0.2
-      end repeat
-    end tell
-  end timeout
-end run
-APPLESCRIPT
-}
-
 printf 'macOS %s (%s), console user %s, process user %s\n' \
   "$(sw_vers -productVersion)" "$(uname -m)" "$(stat -f '%Su' /dev/console)" "$(id -un)"
 
@@ -115,13 +139,19 @@ browser_pid=$!
 printf 'Launched Floorp with PID %s. Waiting for the fixture JavaScript receipt.\n' "$browser_pid"
 wait_for_receipt "$QA_EVIDENCE/page-loaded.json" 60 ||
   fail 'The fixture did not report page load. See floorp.log and the diagnostic screenshot if present.'
+
+if [[ ${QA_AGENT:-} == relay ]]; then
+  QA_STATUS_TOKEN="$status_token" QA_WINDOW="$browser_pid" python scripts/probe_relay_worker.py
+  exit 0
+fi
+
 [[ ! -e "$QA_EVIDENCE/click.json" ]] || fail 'An activation receipt already existed before OS input.'
 
 printf 'Fixture loaded. Sending Return to the foreground Floorp window.\n'
-send_keys 36 || fail 'System Events could not send Return. Check the console session and the Accessibility or Apple Events TCC error above.'
+focus_window "$browser_pid" 36 || fail 'System Events could not send Return. Check the console session and the Accessibility or Apple Events TCC error above.'
 if ! wait_for_receipt "$QA_EVIDENCE/click.json" 4; then
   printf 'No activation after Return. Sending Tab, then Return.\n'
-  send_keys 48 36 || fail 'System Events could not send Tab and Return. See its diagnostic above.'
+  focus_window "$browser_pid" 48 36 || fail 'System Events could not send Tab and Return. See its diagnostic above.'
   wait_for_receipt "$QA_EVIDENCE/click.json" 8 ||
     fail 'The fixture did not receive a trusted button activation after macOS keyboard input.'
 fi

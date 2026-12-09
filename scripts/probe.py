@@ -122,6 +122,7 @@ def main():
 
             result["stage"] = "desktop"
             handler = (relay_fixture.fixture_handler if relay else fixture_handler)(evidence)
+            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if relay and os.name == "nt" else {}
             with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()
@@ -137,6 +138,7 @@ def main():
                             "QA_WORK": str(work),
                             "QA_EVIDENCE": str(evidence),
                         },
+                        **options,
                     )
                 finally:
                     server.shutdown()
