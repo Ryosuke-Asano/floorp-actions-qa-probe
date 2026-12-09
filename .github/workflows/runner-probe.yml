@@ -10,12 +10,14 @@ on:
         options:
           - desktop
           - acp
+          - agent
 
 permissions:
   contents: read
 
 jobs:
   probe:
+    if: inputs.probe != 'agent'
     name: ${{ inputs.probe }} / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -70,5 +72,37 @@ jobs:
         with:
           name: acp-${{ matrix.target }}
           path: evidence-acp/
+          if-no-files-found: warn
+          retention-days: 7
+
+  agent:
+    name: Authenticated Devin / Linux x64
+    if: inputs.probe == 'agent' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Linux desktop test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox scrot
+      - name: Have Devin operate the Floorp fixture through ACP
+        env:
+          QA_AGENT: devin
+          QA_TARGET: linux-x64
+          QA_RUNNER: ubuntu-24.04
+          WINDSURF_API_KEY: ${{ secrets.WINDSURF_API_KEY }}
+        run: python scripts/probe.py
+      - name: Upload authenticated probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-linux-x64
+          path: evidence/
           if-no-files-found: warn
           retention-days: 7

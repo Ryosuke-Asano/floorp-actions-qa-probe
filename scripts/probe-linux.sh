@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+devin_key=${WINDSURF_API_KEY:-}
+unset WINDSURF_API_KEY
+
 mkdir -p "$QA_WORK/package"
 tar -xJf "$QA_INSTALLER" -C "$QA_WORK/package"
 binary=$(find "$QA_WORK/package" -type f -name floorp -print -quit)
@@ -44,14 +47,21 @@ fi
 windows=$(timeout 10 xdotool search --sync --onlyvisible --name 'Floorp runner probe')
 window=${windows%%$'\n'*}
 timeout 10 xdotool windowactivate --sync "$window"
-xdotool key --clearmodifiers Return
-for attempt in {1..12}; do
-  [[ -s "$QA_EVIDENCE/click.json" ]] && break
-  if [[ "$attempt" == 3 ]]; then
-    xdotool key --clearmodifiers Tab Return
+if [[ ${QA_AGENT:-} == devin ]]; then
+  if ! WINDSURF_API_KEY="$devin_key" QA_WINDOW="$window" python scripts/probe_agent.py; then
+    scrot -o "$QA_EVIDENCE/desktop.png" || true
+    exit 1
   fi
-  sleep 1
-done
+else
+  xdotool key --clearmodifiers Return
+  for attempt in {1..12}; do
+    [[ -s "$QA_EVIDENCE/click.json" ]] && break
+    if [[ "$attempt" == 3 ]]; then
+      xdotool key --clearmodifiers Tab Return
+    fi
+    sleep 1
+  done
+fi
 sleep 0.5
 scrot -o "$QA_EVIDENCE/desktop.png"
 if [[ ! -s "$QA_EVIDENCE/click.json" ]]; then

@@ -110,6 +110,7 @@ def main():
                  "--max-time", "180", "--output", str(installer), f"{RELEASE_URL}/{asset}"],
                 check=True,
                 timeout=220,
+                env={key: value for key, value in os.environ.items() if key != "WINDSURF_API_KEY"},
             )
             with installer.open("rb") as file:
                 result["asset_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
