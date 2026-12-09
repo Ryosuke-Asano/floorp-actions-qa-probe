@@ -139,6 +139,7 @@ def main():
                             "QA_URL": f"http://127.0.0.1:{server.server_port}/",
                             "QA_WORK": str(work),
                             "QA_EVIDENCE": str(evidence),
+                            "QA_PYTHON": sys.executable,
                         },
                         **options,
                     )

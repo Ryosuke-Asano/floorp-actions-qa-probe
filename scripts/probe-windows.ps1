@@ -181,8 +181,13 @@ function Invoke-RelayWorker {
     param([IntPtr]$Window, [string]$StatusToken)
 
     $workerPath = Join-Path $PSScriptRoot 'probe_relay_worker.py'
+    $pythonPath = $env:QA_PYTHON
+    if ([string]::IsNullOrWhiteSpace($pythonPath) -or ![IO.Path]::IsPathRooted($pythonPath) -or
+        !(Test-Path -LiteralPath $pythonPath -PathType Leaf)) {
+        throw 'The relay worker requires the absolute Python executable path from the probe launcher.'
+    }
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = (Get-Command python.exe -CommandType Application).Source
+    $startInfo.FileName = $pythonPath
     $startInfo.Arguments = '"{0}"' -f $workerPath
     $startInfo.WorkingDirectory = Split-Path -Parent $PSScriptRoot
     $startInfo.UseShellExecute = $false
