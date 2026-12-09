@@ -34,7 +34,8 @@ def main():
                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **options)
         return 0
     if operation == "supervise":
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+        options = {"creationflags": subprocess.CREATE_NO_WINDOW, "stdout": sys.stdout,
+                   "stderr": sys.stderr} if os.name == "nt" else {}
         try:
             code = subprocess.run([sys.executable, "-u", "scripts/probe.py"], check=False, **options).returncode
         except OSError:
@@ -52,7 +53,11 @@ def main():
             return 0
         finished = wait_for(exit_file, exit_file)
         print(log_file.read_text(encoding="utf-8", errors="replace"), flush=True)
-        return 0 if finished and exit_file.read_text().strip() == "0" else 1
+        if not finished:
+            return 1
+        code = exit_file.read_text().strip()
+        print(f"Floorp relay process exit code: {code}", flush=True)
+        return 0 if code == "0" else 1
     raise SystemExit("Unknown relay job operation")
 
 

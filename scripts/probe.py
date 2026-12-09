@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -122,7 +123,8 @@ def main():
 
             result["stage"] = "desktop"
             handler = (relay_fixture.fixture_handler if relay else fixture_handler)(evidence)
-            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if relay and os.name == "nt" else {}
+            options = {"creationflags": subprocess.CREATE_NO_WINDOW, "stdout": sys.stdout,
+                       "stderr": sys.stderr} if relay and os.name == "nt" else {}
             with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                 worker = threading.Thread(target=server.serve_forever, daemon=True)
                 worker.start()

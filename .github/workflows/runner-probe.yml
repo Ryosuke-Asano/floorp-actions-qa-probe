@@ -178,3 +178,14 @@ jobs:
       - name: Check the relay process result
         if: always()
         run: python scripts/probe_relay_job.py finish
+      - name: Upload relay failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-failure
+          path: |
+            evidence/result.json
+            evidence/desktop-failure.png
+            evidence/floorp.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -145,7 +145,8 @@ def wait_for_status(identity, stage, token):
 def run_desktop(command, stage):
     env = os.environ.copy()
     env.pop("QA_STATUS_TOKEN", None)
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW, "stdout": sys.stdout,
+               "stderr": sys.stderr} if os.name == "nt" else {}
     try:
         subprocess.run(command, check=True, timeout=15, env=env, **options)
     except (OSError, subprocess.SubprocessError):
