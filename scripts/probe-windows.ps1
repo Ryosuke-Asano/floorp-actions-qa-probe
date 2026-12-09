@@ -1,41 +1,34 @@
+[CmdletBinding(DefaultParameterSetName = 'Probe')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Callback')]
+    [ValidateSet('Key', 'Capture')]
+    [string]$Operation,
+
+    [Parameter(Mandatory, ParameterSetName = 'Callback')]
+    [string]$WindowHandle,
+
+    [Parameter(Mandatory, ParameterSetName = 'Callback')]
+    [string]$Value
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-foreach ($name in 'QA_INSTALLER', 'QA_URL', 'QA_EVIDENCE', 'QA_WORK') {
-    if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
-        throw "Missing required environment variable $name."
-    }
-}
+$statusToken = $env:QA_STATUS_TOKEN
+$env:QA_STATUS_TOKEN = $null
 
-$fixture = [Uri]$env:QA_URL
-if (!$fixture.IsAbsoluteUri -or $fixture.Scheme -ne 'http' -or !$fixture.IsLoopback) {
-    throw 'QA_URL must be an absolute loopback HTTP URL.'
-}
-if (!(Test-Path -LiteralPath $env:QA_INSTALLER -PathType Leaf)) {
-    throw 'The Floorp installer at QA_INSTALLER is missing.'
-}
-
-$profilePath = Join-Path $env:QA_WORK 'profile'
-$installPath = Join-Path $env:QA_WORK ('install-' + [Guid]::NewGuid().ToString('N'))
-$browserPath = Join-Path $installPath 'floorp.exe'
-$pageLoaded = Join-Path $env:QA_EVIDENCE 'page-loaded.json'
-$click = Join-Path $env:QA_EVIDENCE 'click.json'
-$screenshot = Join-Path $env:QA_EVIDENCE 'desktop.png'
-New-Item -ItemType Directory -Path $profilePath, $env:QA_EVIDENCE -Force | Out-Null
-foreach ($marker in $pageLoaded, $click, $screenshot) {
-    if (Test-Path -LiteralPath $marker) {
-        throw "Evidence already exists at $marker. Use an empty QA_EVIDENCE directory."
-    }
-}
-
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -TypeDefinition @'
+function Initialize-ProbeDesktop {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 public static class FloorpQaDesktop
 {
+    public const ushort Left = 0x25; // VK_LEFT
+    public const ushort Right = 0x27; // VK_RIGHT
+
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
 
@@ -84,20 +77,137 @@ public static class FloorpQaDesktop
             throw new InvalidOperationException("Floorp lost foreground focus before keyboard input.");
 
         const uint InputKeyboard = 1;
+        const uint ExtendedKey = 1;
         const uint KeyUp = 2;
         Input[] inputs = new Input[2];
         inputs[0].Type = InputKeyboard;
         inputs[0].Data.Keyboard.VirtualKey = virtualKey;
+        if (virtualKey == Left || virtualKey == Right)
+            inputs[0].Data.Keyboard.Flags = ExtendedKey;
         inputs[1] = inputs[0];
-        inputs[1].Data.Keyboard.Flags = KeyUp;
+        inputs[1].Data.Keyboard.Flags |= KeyUp;
         if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != inputs.Length)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput did not inject both key events.");
     }
 }
 '@
+}
+
+function Save-ProbeDesktop {
+    param([IntPtr]$Window, [string]$Path)
+
+    if ([FloorpQaDesktop]::GetForegroundWindow() -ne $Window) {
+        throw 'Floorp lost foreground focus before desktop capture.'
+    }
+    $bounds = [System.Windows.Forms.Screen]::FromHandle($Window).Bounds
+    $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+        } finally {
+            $graphics.Dispose()
+        }
+        $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $bitmap.Dispose()
+    }
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Desktop capture did not write $([IO.Path]::GetFileName($Path))."
+    }
+    return $bounds
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Callback') {
+    $handle = 0L
+    if ($WindowHandle -cnotmatch '\A[1-9][0-9]*\z' -or ![long]::TryParse($WindowHandle, [ref]$handle) -or
+        ([IntPtr]::Size -eq 4 -and $handle -gt [int]::MaxValue)) {
+        throw 'A Windows callback requires a positive decimal WindowHandle.'
+    }
+    if ($Operation -eq 'Key' -and $Value -notin 'Left', 'Right') {
+        throw 'The Windows Key callback accepts Left or Right.'
+    }
+    if ($Operation -eq 'Capture' -and
+        ($Value -notmatch '\A(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])' -or
+         [IO.Path]::GetExtension($Value) -ne '.png')) {
+        throw 'The Windows Capture callback requires an absolute PNG path.'
+    }
+
+    Initialize-ProbeDesktop
+    $callbackWindow = [IntPtr]::new($handle)
+    if ($Operation -eq 'Key') {
+        $virtualKey = if ($Value -eq 'Left') { [FloorpQaDesktop]::Left } else { [FloorpQaDesktop]::Right }
+        [FloorpQaDesktop]::PressKey($callbackWindow, $virtualKey)
+    } else {
+        $null = Save-ProbeDesktop -Window $callbackWindow -Path $Value
+    }
+    return
+}
+
+foreach ($name in 'QA_INSTALLER', 'QA_URL', 'QA_EVIDENCE', 'QA_WORK') {
+    if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+        throw "Missing required environment variable $name."
+    }
+}
+
+$fixture = [Uri]$env:QA_URL
+if (!$fixture.IsAbsoluteUri -or $fixture.Scheme -ne 'http' -or !$fixture.IsLoopback) {
+    throw 'QA_URL must be an absolute loopback HTTP URL.'
+}
+if (!(Test-Path -LiteralPath $env:QA_INSTALLER -PathType Leaf)) {
+    throw 'The Floorp installer at QA_INSTALLER is missing.'
+}
+
+$profilePath = Join-Path $env:QA_WORK 'profile'
+$installPath = Join-Path $env:QA_WORK ('install-' + [Guid]::NewGuid().ToString('N'))
+$browserPath = Join-Path $installPath 'floorp.exe'
+$pageLoaded = Join-Path $env:QA_EVIDENCE 'page-loaded.json'
+$click = Join-Path $env:QA_EVIDENCE 'click.json'
+$screenshot = Join-Path $env:QA_EVIDENCE 'desktop.png'
+New-Item -ItemType Directory -Path $profilePath, $env:QA_EVIDENCE -Force | Out-Null
+foreach ($marker in $pageLoaded, $click, $screenshot) {
+    if (Test-Path -LiteralPath $marker) {
+        throw "Evidence already exists at $marker. Use an empty QA_EVIDENCE directory."
+    }
+}
+
+Initialize-ProbeDesktop
 
 function Get-ProbeBrowserProcess {
     Get-Process -Name 'floorp' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $browserPath }
+}
+
+function Invoke-RelayWorker {
+    param([IntPtr]$Window, [string]$StatusToken)
+
+    $workerPath = Join-Path $PSScriptRoot 'probe_relay_worker.py'
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = (Get-Command python.exe -CommandType Application).Source
+    $startInfo.Arguments = '"{0}"' -f $workerPath
+    $startInfo.WorkingDirectory = Split-Path -Parent $PSScriptRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.EnvironmentVariables['QA_WINDOW'] = $Window.ToInt64().ToString([Globalization.CultureInfo]::InvariantCulture)
+    if ($StatusToken) {
+        $startInfo.EnvironmentVariables['QA_STATUS_TOKEN'] = $StatusToken
+    }
+
+    Write-Host "Starting the relay worker for Floorp window $Window."
+    $worker = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $workerOutput = $worker.StandardOutput.ReadToEndAsync()
+        $workerErrors = $worker.StandardError.ReadToEndAsync()
+        $worker.WaitForExit()
+        [Console]::Out.Write($workerOutput.GetAwaiter().GetResult())
+        [Console]::Error.Write($workerErrors.GetAwaiter().GetResult())
+        if ($worker.ExitCode -ne 0) {
+            throw "Windows relay worker failed (exit $($worker.ExitCode))."
+        }
+    } finally {
+        $worker.Dispose()
+    }
 }
 
 $installer = $null
@@ -151,6 +261,10 @@ try {
     if ([FloorpQaDesktop]::GetForegroundWindow() -ne $window) {
         throw "The fixture loaded, but Windows could not foreground Floorp window $window in session $session."
     }
+    if ($env:QA_AGENT -eq 'relay') {
+        Invoke-RelayWorker -Window $window -StatusToken $statusToken
+        return
+    }
     if (Test-Path -LiteralPath $click) {
         throw 'A click.json receipt appeared before Windows keyboard input.'
     }
@@ -175,25 +289,7 @@ try {
     }
 
     Start-Sleep -Milliseconds 500
-    if ([FloorpQaDesktop]::GetForegroundWindow() -ne $window) {
-        throw 'Floorp lost foreground focus before desktop capture.'
-    }
-    $bounds = [System.Windows.Forms.Screen]::FromHandle($window).Bounds
-    $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    try {
-        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-        try {
-            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-        } finally {
-            $graphics.Dispose()
-        }
-        $bitmap.Save($screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
-    } finally {
-        $bitmap.Dispose()
-    }
-    if (!(Test-Path -LiteralPath $screenshot -PathType Leaf)) {
-        throw 'Desktop capture did not write desktop.png.'
-    }
+    $bounds = Save-ProbeDesktop -Window $window -Path $screenshot
     Write-Host "Trusted fixture activation recorded. Captured $($bounds.Width)x$($bounds.Height) desktop.png."
 } finally {
     if ($launcher) {
