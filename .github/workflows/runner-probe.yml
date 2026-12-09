@@ -12,6 +12,7 @@ on:
           - acp
           - agent
           - relay
+          - hosted-relay
       relay_target:
         description: Desktop for the live relay probe
         type: choice
@@ -21,6 +22,10 @@ on:
           - windows-x64
           - macos-intel
           - macos-arm64
+      use_devin:
+        description: Use Devin for the hosted relay
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -118,8 +123,8 @@ jobs:
           retention-days: 7
 
   relay:
-    name: Local Devin relay / ${{ inputs.relay_target }}
-    if: inputs.probe == 'relay' && github.ref == 'refs/heads/main' && github.repository == 'Ryosuke-Asano/floorp-actions-qa-probe'
+    name: ${{ inputs.probe == 'hosted-relay' && 'Hosted relay desktop' || 'Local Devin relay' }} / ${{ inputs.relay_target }}
+    if: (inputs.probe == 'relay' || inputs.probe == 'hosted-relay') && github.ref == 'refs/heads/main' && github.repository == 'Ryosuke-Asano/floorp-actions-qa-probe'
     strategy:
       matrix:
         runner:
@@ -144,6 +149,7 @@ jobs:
           QA_TARGET: ${{ inputs.relay_target }}
           QA_RUNNER: ${{ matrix.runner }}
           QA_STATUS_TOKEN: ${{ github.token }}
+          QA_RELAY_STATUS_CREATOR: ${{ inputs.probe == 'hosted-relay' && 'github-actions[bot]' || 'Ryosuke-Asano' }}
         run: python scripts/probe_relay_job.py start
       - name: Wait for the initial Floorp observation
         run: python scripts/probe_relay_job.py wait 1
@@ -189,3 +195,41 @@ jobs:
             evidence/floorp.log
           if-no-files-found: ignore
           retention-days: 7
+
+  hosted_controller:
+    name: Hosted relay controller / Linux x64
+    if: inputs.probe == 'hosted-relay' && github.ref == 'refs/heads/main' && github.repository == 'Ryosuke-Asano/floorp-actions-qa-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Control Floorp on the other runner
+        shell: bash
+        env:
+          QA_RELAY_GH_TOKEN: ${{ github.token }}
+          QA_USE_DEVIN: ${{ inputs.use_devin }}
+          WINDSURF_API_KEY: ${{ inputs.use_devin && secrets.WINDSURF_API_KEY || '' }}
+        run: |
+          args=(--hosted "$GITHUB_RUN_ID")
+          if [[ "$QA_USE_DEVIN" == false ]]; then
+            args+=(--scripted)
+          fi
+          python scripts/probe_relay_controller.py "${args[@]}"
+      - name: Upload controller evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-controller
+          path: evidence/relay-*/controller.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true

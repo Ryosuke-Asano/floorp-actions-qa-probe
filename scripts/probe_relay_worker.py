@@ -1,4 +1,4 @@
-"""Run the two GitHub status handoffs in the live Linux desktop probe."""
+"""Run the two GitHub status handoffs in the live desktop probe."""
 
 import json
 import os
@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 OWNER = "Ryosuke-Asano"
+ACTIONS_BOT = "github-actions[bot]"
 REPOSITORY = f"{OWNER}/floorp-actions-qa-probe"
 STATUS_WAIT_SECONDS = 150
 STATUS_POLL_SECONDS = 6
@@ -92,14 +93,14 @@ def read_statuses(request, timeout):
     return statuses
 
 
-def status_key(statuses, context, target_url):
-    # The list endpoint returns newest first. Use the latest matching status from the owner.
+def status_key(statuses, context, target_url, expected_creator):
+    # The list endpoint returns newest first. Only consider statuses from the configured writer.
     for status in statuses:
         if not isinstance(status, dict) or status.get("context") != context:
             continue
         creator = status.get("creator")
         login = creator.get("login") if isinstance(creator, dict) else None
-        if not isinstance(login, str) or login.casefold() != OWNER.casefold():
+        if not isinstance(login, str) or login.casefold() != expected_creator.casefold():
             continue
         if status.get("target_url") != target_url:
             continue
@@ -110,7 +111,7 @@ def status_key(statuses, context, target_url):
     return None
 
 
-def wait_for_status(identity, stage, token):
+def wait_for_status(identity, stage, token, expected_creator):
     run_id = identity["run_id"]
     context = f"floorp-qa-relay/{run_id}/{identity['attempt']}/{stage}"
     target_url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
@@ -131,7 +132,7 @@ def wait_for_status(identity, stage, token):
         statuses = read_statuses(request, timeout=min(8, remaining))
         if statuses is not None:
             reached_api = True
-            key = status_key(statuses, context, target_url)
+            key = status_key(statuses, context, target_url, expected_creator)
             if key is not None:
                 return key
         remaining = deadline - time.monotonic()
@@ -200,6 +201,9 @@ def main():
         window = required_env("QA_WINDOW", r"[1-9][0-9]*")
         if os.environ.get("GITHUB_REPOSITORY", "").casefold() != REPOSITORY.casefold():
             raise RelayError("Wrong GitHub repository for the hosted relay probe")
+        expected_creator = os.environ.get("QA_RELAY_STATUS_CREATOR", OWNER)
+        if expected_creator.casefold() not in (OWNER.casefold(), ACTIONS_BOT):
+            raise RelayError("Invalid relay status writer")
         identity = {
             "run_id": required_env("GITHUB_RUN_ID", r"[1-9][0-9]*"),
             "attempt": required_env("GITHUB_RUN_ATTEMPT", r"[1-9][0-9]*"),
@@ -215,7 +219,7 @@ def main():
             publish_observation(evidence, identity, fixture, window)
             session = fixture["session"]
             if stage < 3:
-                previous_key = wait_for_status(identity, stage, token)
+                previous_key = wait_for_status(identity, stage, token, expected_creator)
                 run_desktop(desktop_command(identity["system"], "Key", window, previous_key), stage)
     except RelayError as error:
         print(f"Relay worker failed: {error}", file=sys.stderr)

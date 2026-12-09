@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -20,12 +21,14 @@ REPOSITORY = "Ryosuke-Asano/floorp-actions-qa-probe"
 WORKFLOW_NAME = "Floorp runner probe"
 WORKFLOW_FILE = "runner-probe.yml"
 STATUS_CREATOR = "ryosuke-asano"
+HOSTED_STATUS_CREATOR = "github-actions[bot]"
+HOSTED_TOKEN = "QA_RELAY_GH_TOKEN"
 SERVER = "floorp_fixture"
 OBSERVE = "observe_floorp_fixture"
 PRESS = "press_floorp_key"
 KEYS = ("Left", "Right")
 PERMITTED_TOOLS = [f"mcp__{SERVER}__{tool}" for tool in (OBSERVE, PRESS)]
-SECRET_VARS = {"WINDSURF_API_KEY", "DEVIN_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}
+SECRET_VARS = {"WINDSURF_API_KEY", "DEVIN_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", HOSTED_TOKEN}
 START_WAIT = 360
 STAGE_WAIT = 26
 ID_PATTERN = r"[1-9][0-9]{0,19}"
@@ -49,10 +52,13 @@ class Run:
     run_id: str
     attempt: str
     sha: str
+    creator: str = STATUS_CREATOR
+    gh_config_dir: Path | None = None
 
     def __post_init__(self):
         if not (re.fullmatch(ID_PATTERN, self.run_id) and re.fullmatch(ID_PATTERN, self.attempt)
-                and re.fullmatch(SHA_PATTERN, self.sha)):
+                and re.fullmatch(SHA_PATTERN, self.sha)
+                and self.creator in (STATUS_CREATOR, HOSTED_STATUS_CREATOR)):
             raise RelayError("Invalid run identity")
 
     @property
@@ -79,9 +85,11 @@ def session_directory():
             shutil.rmtree(root, ignore_errors=True)
 
 
-def gh(*args, timeout=8):
+def gh(*args, timeout=8, config_dir=None):
     environment = resident_environment()
     environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+    if config_dir is not None:
+        environment["GH_CONFIG_DIR"] = str(config_dir)
     return subprocess.run(
         ["gh", *args], env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
     )
@@ -93,19 +101,43 @@ def github_json(result, reason):
     return json.loads(result.stdout)
 
 
-def verify_run(run_id):
+def hosted_github_config(run_id, root):
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
+            or os.environ.get("GITHUB_RUN_ID") != run_id
+            or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"):
+        raise RelayError("Expected the probe's hosted main-branch workflow")
+    token = os.environ.get(HOSTED_TOKEN, "")
+    if not token:
+        raise RelayError("The hosted controller requires its job GitHub token")
+    config_dir = root / "github"
+    config_dir.mkdir(mode=0o700)
+    with (config_dir / "hosts.yml").open("x", encoding="utf-8") as config:
+        json.dump({"github.com": {"oauth_token": token, "user": HOSTED_STATUS_CREATOR}}, config)
+    (config_dir / "hosts.yml").chmod(0o600)
+    return config_dir
+
+
+def verify_run(run_id, config_dir=None):
     data = github_json(gh(
         "run", "view", run_id, "-R", REPOSITORY, "--json",
         "attempt,databaseId,event,headBranch,headSha,status,url,workflowDatabaseId,workflowName",
+        config_dir=config_dir,
     ), "GitHub could not read the selected run")
     if (data.get("databaseId") != int(run_id) or data.get("event") != "workflow_dispatch"
             or data.get("headBranch") != "main" or data.get("workflowName") != WORKFLOW_NAME
             or data.get("status") not in ("queued", "in_progress", "pending", "requested", "waiting")
             or type(data.get("attempt")) is not int):
         raise RelayError("Expected an active main-branch dispatch of the Floorp runner probe")
-    run = Run(run_id, str(data["attempt"]), data["headSha"])
+    creator = HOSTED_STATUS_CREATOR if config_dir is not None else STATUS_CREATOR
+    run = Run(run_id, str(data["attempt"]), data["headSha"], creator, config_dir)
+    if config_dir is not None and (run.sha != os.environ.get("GITHUB_SHA")
+                                   or run.attempt != os.environ.get("GITHUB_RUN_ATTEMPT")):
+        raise RelayError("The run attempt or commit did not match the hosted job")
     workflow_id = github_json(gh(
         "api", "--hostname", "github.com", f"repos/{REPOSITORY}/actions/workflows/{WORKFLOW_FILE}", "--jq", ".id",
+        config_dir=config_dir,
     ), "GitHub could not identify the relay workflow")
     if data.get("url") != run.url or data.get("workflowDatabaseId") != workflow_id or type(workflow_id) is not int:
         raise RelayError("GitHub returned a different run or workflow identity")
@@ -148,6 +180,7 @@ def wait_observation(run, stage, previous_key, session, root, timeout):
                 result = gh(
                     "run", "download", run.run_id, "-R", REPOSITORY,
                     "--name", f"relay-stage-{stage}", "--dir", name, timeout=min(8, remaining),
+                    config_dir=run.gh_config_dir,
                 )
             except subprocess.TimeoutExpired:
                 result = None
@@ -171,11 +204,12 @@ def publish_key(run, stage, key):
         "api", "--hostname", "github.com", "--method", "POST", f"repos/{REPOSITORY}/statuses/{run.sha}",
         "-f", "state=success", "-f", f"context={context}", "-f", f"description={key}",
         "-f", f"target_url={run.url}",
+        config_dir=run.gh_config_dir,
     ), "GitHub rejected the relay key status")
     creator = result.get("creator")
     if (result.get("context") != context or result.get("state") != "success"
             or result.get("description") != key or result.get("target_url") != run.url
-            or not isinstance(creator, dict) or str(creator.get("login", "")).casefold() != STATUS_CREATOR
+            or not isinstance(creator, dict) or str(creator.get("login", "")).casefold() != run.creator
             or type(result.get("id")) is not int or result["id"] <= 0):
         raise RelayError("GitHub returned an unexpected relay key status")
     return result["id"]
@@ -304,21 +338,47 @@ def verify_proof(run, session, proof):
             previous_key = action["key"]
 
 
-def controller(run_id):
+def prepare_devin(root, hosted, evidence):
+    if hosted:
+        import probe_acp
+
+        key = os.environ.get("WINDSURF_API_KEY", "")
+        if not key.strip():
+            raise RelayError("The hosted ACP controller requires its Devin API key")
+        bundle = root / "cli"
+        bundle.mkdir()
+        target = probe_acp.platform_target(platform.system(), platform.machine())
+        executable = probe_acp.install_bundle(bundle, target, evidence)
+        environment = probe_acp.clean_environment(root)
+        environment["WINDSURF_API_KEY"] = key
+        return executable, environment
+
+    executable = shutil.which("devin")
+    if not executable:
+        raise RelayError("The resident Devin CLI was not found on PATH")
+    return executable, resident_environment()
+
+
+def controller(run_id, *, hosted=False, scripted=False):
     import probe_agent
 
     evidence = {
         "run_id": run_id, "repository": REPOSITORY, "status": "failed", "stage": "run",
+        "controller": "hosted" if hosted else "local",
+        "controller_system": platform.system(), "controller_architecture": platform.machine(),
+        "operator": "scripted" if scripted else "devin",
         "requested_model": probe_agent.MODEL, "model_verification": "unreported", "permission_requests_denied": 0,
     }
     output = Path(__file__).resolve().parent.parent / "evidence" / f"relay-{run_id}" / "controller.json"
     try:
-        run = verify_run(run_id)
-        evidence.update(attempt=run.attempt, sha=run.sha, run_url=run.url, stage="setup")
-        devin = shutil.which("devin")
-        if not devin:
-            raise RelayError("The resident Devin CLI was not found on PATH")
         with session_directory() as root:
+            github_config = hosted_github_config(run_id, root) if hosted else None
+            run = verify_run(run_id, github_config)
+            evidence.update(attempt=run.attempt, sha=run.sha, run_url=run.url, stage="setup")
+            if hosted:
+                evidence["controller_job"] = os.environ.get("GITHUB_JOB", "")
+            if not scripted:
+                devin, devin_env = prepare_devin(root, hosted, evidence)
             workspace = root / "workspace"
             workspace.mkdir()
             config = root / "config.json"
@@ -338,24 +398,38 @@ def controller(run_id):
             session = initial["session"]
             evidence["session"] = session
             journal = root / "proof.json"
+            mcp_env = []
+            if github_config is not None:
+                mcp_env = [
+                    {"name": "GH_CONFIG_DIR", "value": str(github_config)},
+                    {"name": "WINDSURF_API_KEY", "value": ""},
+                ]
             server = {
                 "name": SERVER, "command": sys.executable,
                 "args": ["-I", "-B", str(Path(__file__).resolve()), "--mcp", run.run_id, run.attempt, run.sha,
-                         session, str(journal)],
-                "env": [],
+                         session, str(journal), run.creator],
+                "env": mcp_env,
             }
-            print("Stage 1 is available. Starting local Devin ACP.", flush=True)
-            probe_agent.PROMPT = PROMPT
             try:
-                asyncio.run(probe_agent.run_acp(
-                    [devin, "--config", str(config), "acp", "--model", probe_agent.MODEL, "--process-model", "in-process"],
-                    resident_environment(), workspace, server, evidence,
-                ))
+                if scripted:
+                    print("Stage 1 is available. Exercising the two-action transport.", flush=True)
+                    relay = Relay(run, session, journal)
+                    observation = relay.observe()
+                    observation = relay.press(observation["key"])
+                    relay.press(observation["key"])
+                else:
+                    print("Stage 1 is available. Starting Devin ACP.", flush=True)
+                    probe_agent.PROMPT = PROMPT
+                    asyncio.run(probe_agent.run_acp(
+                        [devin, "--config", str(config), "acp", "--model", probe_agent.MODEL,
+                         "--process-model", "in-process"],
+                        devin_env, workspace, server, evidence,
+                    ))
             finally:
                 if journal.is_file():
                     evidence.update(json.loads(journal.read_text(encoding="utf-8")))
             evidence["stage"] = "proof"
-            if evidence["model_verification"] != "matched":
+            if not scripted and evidence["model_verification"] != "matched":
                 raise RelayError("ACP did not identify the exact requested model in its session state")
             verify_proof(run, session, evidence)
             evidence["status"] = "passed"
@@ -375,19 +449,24 @@ def controller(run_id):
 
 
 def main():
-    if len(sys.argv) == 7 and sys.argv[1] == "--mcp":
-        run_id, attempt, sha, session, journal = sys.argv[2:]
+    if len(sys.argv) == 8 and sys.argv[1] == "--mcp":
+        run_id, attempt, sha, session, journal, creator = sys.argv[2:]
         try:
-            serve(Run(run_id, attempt, sha), session, Path(journal))
-        except RelayError:
+            config_dir = Path(os.environ["GH_CONFIG_DIR"]) if creator == HOSTED_STATUS_CREATOR else None
+            serve(Run(run_id, attempt, sha, creator, config_dir), session, Path(journal))
+        except (KeyError, RelayError):
             return 1
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_id", metavar="RUN_ID", help="GitHub Actions run ID of an existing relay dispatch")
+    parser.add_argument("--hosted", action="store_true", help="Use the hosted controller job's credentials")
+    parser.add_argument("--scripted", action="store_true", help="Check hosted relay transport without Devin")
     args = parser.parse_args()
     if not re.fullmatch(ID_PATTERN, args.run_id):
         parser.error("RUN_ID must be a positive decimal integer")
-    return controller(args.run_id)
+    if args.scripted and not args.hosted:
+        parser.error("--scripted requires --hosted")
+    return controller(args.run_id, hosted=args.hosted, scripted=args.scripted)
 
 
 if __name__ == "__main__":
