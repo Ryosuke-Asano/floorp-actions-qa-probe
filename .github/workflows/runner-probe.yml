@@ -11,13 +11,14 @@ on:
           - desktop
           - acp
           - agent
+          - relay
 
 permissions:
   contents: read
 
 jobs:
   probe:
-    if: inputs.probe != 'agent'
+    if: inputs.probe == 'desktop' || inputs.probe == 'acp'
     name: ${{ inputs.probe }} / ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -106,3 +107,75 @@ jobs:
           path: evidence/
           if-no-files-found: warn
           retention-days: 7
+
+  relay:
+    name: Local Devin relay / Linux x64
+    if: inputs.probe == 'relay' && github.ref == 'refs/heads/main' && github.repository == 'Ryosuke-Asano/floorp-actions-qa-probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Linux desktop test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox scrot
+      - name: Start the disposable Floorp desktop
+        env:
+          QA_AGENT: relay
+          QA_TARGET: linux-x64
+          QA_RUNNER: ubuntu-24.04
+          QA_STATUS_TOKEN: ${{ github.token }}
+        run: |
+          (
+            set +e
+            python scripts/probe.py
+            echo "$?" > "$RUNNER_TEMP/floorp-relay-exit.tmp"
+            mv "$RUNNER_TEMP/floorp-relay-exit.tmp" "$RUNNER_TEMP/floorp-relay-exit"
+          ) </dev/null >"$RUNNER_TEMP/floorp-relay.log" 2>&1 &
+      - name: Wait for the initial Floorp observation
+        run: bash scripts/wait-relay.sh evidence/relay-stage-1/observation.json
+      - name: Publish the initial observation
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-stage-1
+          path: evidence/relay-stage-1/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Wait for the first model-directed action
+        run: bash scripts/wait-relay.sh evidence/relay-stage-2/observation.json
+      - name: Publish the second observation
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-stage-2
+          path: evidence/relay-stage-2/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Wait for the second model-directed action
+        run: bash scripts/wait-relay.sh evidence/relay-stage-3/observation.json
+      - name: Publish the completed observation
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-stage-3
+          path: evidence/relay-stage-3/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Check the relay process result
+        if: always()
+        run: |
+          if [[ ! -e "$RUNNER_TEMP/floorp-relay.log" ]]; then
+            exit 0
+          fi
+          if ! bash scripts/wait-relay.sh "$RUNNER_TEMP/floorp-relay-exit"; then
+            cat "$RUNNER_TEMP/floorp-relay.log"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/floorp-relay.log"
+          test "$(cat "$RUNNER_TEMP/floorp-relay-exit")" = 0

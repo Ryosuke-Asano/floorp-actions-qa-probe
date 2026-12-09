@@ -2,7 +2,8 @@
 set -euo pipefail
 
 devin_key=${WINDSURF_API_KEY:-}
-unset WINDSURF_API_KEY
+status_token=${QA_STATUS_TOKEN:-}
+unset WINDSURF_API_KEY QA_STATUS_TOKEN
 
 mkdir -p "$QA_WORK/package"
 tar -xJf "$QA_INSTALLER" -C "$QA_WORK/package"
@@ -47,6 +48,10 @@ fi
 windows=$(timeout 10 xdotool search --sync --onlyvisible --name 'Floorp runner probe')
 window=${windows%%$'\n'*}
 timeout 10 xdotool windowactivate --sync "$window"
+if [[ ${QA_AGENT:-} == relay ]]; then
+  QA_STATUS_TOKEN="$status_token" QA_WINDOW="$window" python scripts/probe_relay_worker.py
+  exit 0
+fi
 if [[ ${QA_AGENT:-} == devin ]]; then
   if ! WINDSURF_API_KEY="$devin_key" QA_WINDOW="$window" python scripts/probe_agent.py; then
     scrot -o "$QA_EVIDENCE/desktop.png" || true
