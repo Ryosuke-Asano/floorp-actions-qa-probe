@@ -6,8 +6,9 @@ import re
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -81,7 +82,7 @@ def read_statuses(request, timeout):
         if 500 <= status <= 599:
             return None
         raise RelayError(f"GitHub commit status API returned HTTP {status}") from None
-    except (URLError, OSError):
+    except (OSError, HTTPException):
         return None
     except ValueError:
         raise RelayError("Invalid GitHub commit status API response") from None
